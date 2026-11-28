@@ -3,13 +3,13 @@
 use std::io;
 use std::mem::size_of;
 
-use zerocopy::AsBytes;
+use zerocopy::{Immutable, IntoBytes};
 
 use crate::crypto;
 use crate::rle;
 use crate::{
-    ExtConfig, ExtConfig2, ImageHeader, LayerHeader, Magic, MagicHeader,
-    OmniHeader, SplitHeader, F32LE, U16LE, U32LE,
+    ExtConfig, ExtConfig2, ImageHeader, LayerHeader, LayerHeaderEx, Magic,
+    MagicHeader, OmniHeader, SplitHeader, F32LE, U16LE, U32LE,
 };
 
 /// Quantizes and encodes 8bpp samples into an RLE7-encoded slice with optional
@@ -119,8 +119,10 @@ pub struct Builder {
     ext_config: ExtConfig,
 
     machine_type: Vec<u8>,
-    encryption_mode: u32,
+    encryption_mode: u8,
     encryption_key: U32LE,
+    software_version: u32,
+    timestamp_minutes: u32,
 
     level_set_count: u32,
     aa_levels: u32,
@@ -140,13 +142,31 @@ struct Layer {
     z: f32,
     exposure_s: f32,
     light_off_time_s: f32,
+    params: Option<LayerParams>,
     data: Vec<u8>,
+}
+
+/// Per-layer motion and light settings, recorded in version 3 CTB files.
+///
+/// These are ignored when writing other formats/versions, which only support
+/// file-wide settings.
+#[derive(Copy, Clone, Debug, Default, PartialEq)]
+pub struct LayerParams {
+    /// Platform lift distance after this layer, in millimeters.
+    pub lift_dist_mm: f32,
+    /// Platform lift speed after this layer, in millimeters per minute.
+    pub lift_speed_mmpm: f32,
+    /// Platform retract speed, in millimeters per minute.
+    pub retract_speed_mmpm: f32,
+    /// UV LED PWM level, 0-255.
+    pub pwm_level: f32,
 }
 
 impl Builder {
     /// Creates a builder for a file with the given flavor.
     ///
-    /// The `version` is, in practice, always 2.
+    /// The `version` is 2 for all formats, or 3 for CTB files with per-layer
+    /// settings (see `layer_with_params`).
     pub fn for_revision(magic: Magic, version: u32) -> Self {
         let encryption_mode = match magic {
             Magic::CBDDLP => 0,
@@ -174,6 +194,8 @@ impl Builder {
             machine_type: vec![],
             encryption_mode,
             encryption_key: U32LE::default(),
+            software_version: 0,
+            timestamp_minutes: 0,
             level_set_count: 1,
             aa_levels: 1,
             layers: vec![],
@@ -198,7 +220,7 @@ impl Builder {
     ///
     /// This field is poorly understood; it defaults to 0 for file formats that
     /// have not been observed using encryption, and `0xF` for those that have.
-    pub fn encryption_mode(&mut self, x: u32) -> &mut Self {
+    pub fn encryption_mode(&mut self, x: u8) -> &mut Self {
         self.encryption_mode = x;
         self
     }
@@ -209,6 +231,20 @@ impl Builder {
     /// to see. `0` means no encryption.
     pub fn encryption_key(&mut self, x: u32) -> &mut Self {
         self.encryption_key = U32LE::new(x);
+        self
+    }
+
+    /// Updates the slicer software version that will be recorded, encoded as
+    /// `0xMM_mm_pp_00` (e.g. `0x0109_0000` for 1.9.0).
+    pub fn software_version(&mut self, x: u32) -> &mut Self {
+        self.software_version = x;
+        self
+    }
+
+    /// Updates the "modified" timestamp that will be recorded, in minutes
+    /// since the Unix epoch.
+    pub fn timestamp_minutes(&mut self, x: u32) -> &mut Self {
+        self.timestamp_minutes = x;
         self
     }
 
@@ -406,9 +442,47 @@ impl Builder {
             z,
             exposure_s,
             light_off_time_s,
+            params: None,
             data,
         });
         self
+    }
+
+    /// Appends a layer with its own lift/retract/PWM settings.
+    ///
+    /// The settings are only written to version 3 CTB files; layers added with
+    /// plain `layer` get the file-wide settings in that case.
+    pub fn layer_with_params(
+        &mut self,
+        z: f32,
+        exposure_s: f32,
+        light_off_time_s: f32,
+        params: LayerParams,
+        data: Vec<u8>,
+    ) -> &mut Self {
+        self.layers.push(Layer {
+            z,
+            exposure_s,
+            light_off_time_s,
+            params: Some(params),
+            data,
+        });
+        self
+    }
+
+    /// Whether this builder writes version 3 CTB extended layer records.
+    fn has_layer_ex(&self) -> bool {
+        self.magic == Magic::CTB && self.version >= 3
+    }
+
+    /// The file-wide layer settings, used for layers without their own.
+    fn default_layer_params(&self) -> LayerParams {
+        LayerParams {
+            lift_dist_mm: self.ext_config.lift_dist_mm.get(),
+            lift_speed_mmpm: self.ext_config.lift_speed_mmpm.get(),
+            retract_speed_mmpm: self.ext_config.retract_speed_mmpm.get(),
+            pwm_level: f32::from(self.pwm_level.get()),
+        }
     }
 
     /// Gathers up all the information provided to the builder and generates a
@@ -464,29 +538,54 @@ impl Builder {
             (size_of::<LayerHeader>() * self.layers.len()) as i64,
         ))?;
 
-        // Collect layer data characteristics.
-        let data_locations = {
-            let mut locs = vec![];
-            let mut offset = out.seek(io::SeekFrom::Current(0))?;
-            for layer in &self.layers {
-                locs.push((offset, layer.data.len()));
-                out.write_all(&layer.data)?;
-                offset += layer.data.len() as u64;
-            }
-            locs
+        // Write layer data (preceded, in version 3 CTB files, by an extended
+        // layer record), collecting each layer's table entry as we go.
+        let ex_size = if self.has_layer_ex() {
+            size_of::<LayerHeaderEx>()
+        } else {
+            0
         };
-
-        // Seek back and emit table.
-        out.seek(io::SeekFrom::Start(layer_table_offset as u64))?;
-        for (layer, (offset, size)) in self.layers.iter().zip(&data_locations) {
+        // UVtools writes 84 here for v3: the 36-byte table entry plus the 48
+        // bytes the extended record adds (it embeds a copy of the entry).
+        let table_size = if self.has_layer_ex() {
+            size_of::<LayerHeaderEx>() as u32
+        } else {
+            0
+        };
+        let mut table = Vec::with_capacity(self.layers.len());
+        let mut offset = out.seek(io::SeekFrom::Current(0))?;
+        for layer in &self.layers {
+            let data_offset = offset + ex_size as u64;
             let header = LayerHeader {
                 z: F32LE::new(layer.z),
                 exposure_s: F32LE::new(layer.exposure_s),
                 light_off_time_s: F32LE::new(layer.light_off_time_s),
-                data_offset: U32LE::new(*offset as u32),
-                data_len: U32LE::new(*size as u32),
+                data_offset: U32LE::new(data_offset as u32),
+                data_len: U32LE::new(layer.data.len() as u32),
+                table_size: U32LE::new(table_size),
                 ..LayerHeader::default()
             };
+            if self.has_layer_ex() {
+                let p = layer.params.unwrap_or_else(|| self.default_layer_params());
+                let ex = LayerHeaderEx {
+                    header: header.clone(),
+                    total_size: U32LE::new((ex_size + layer.data.len()) as u32),
+                    lift_dist_mm: F32LE::new(p.lift_dist_mm),
+                    lift_speed_mmpm: F32LE::new(p.lift_speed_mmpm),
+                    retract_speed_mmpm: F32LE::new(p.retract_speed_mmpm),
+                    pwm_level: F32LE::new(p.pwm_level),
+                    ..LayerHeaderEx::default()
+                };
+                out.write_all(ex.as_bytes())?;
+            }
+            out.write_all(&layer.data)?;
+            offset = data_offset + layer.data.len() as u64;
+            table.push(header);
+        }
+
+        // Seek back and emit table.
+        out.seek(io::SeekFrom::Start(layer_table_offset as u64))?;
+        for header in &table {
             out.write_all(header.as_bytes())?;
         }
 
@@ -504,8 +603,15 @@ impl Builder {
                 &ExtConfig2 {
                     machine_type_offset: U32LE::new(machine_type_offset),
                     machine_type_len: U32LE::new(self.machine_type.len() as u32),
-                    encryption_mode: U32LE::new(self.encryption_mode),
+                    encryption_mode: self.encryption_mode,
+                    per_layer_settings: if self.has_layer_ex() {
+                        (self.version * 0x10) as u8
+                    } else {
+                        0
+                    },
+                    mysterious_id: U32LE::new(self.timestamp_minutes),
                     antialias_level: U32LE::new(self.aa_levels),
+                    software_version: U32LE::new(self.software_version),
                     ..ExtConfig2::default()
                 },
                 &mut out,
@@ -577,7 +683,7 @@ impl Builder {
 
                 machine_type_offset: U32LE::new(machine_type_offset),
                 machine_type_len: U32LE::new(self.machine_type.len() as u32),
-                encryption_mode: U32LE::new(self.encryption_mode),
+                encryption_mode: U32LE::new(u32::from(self.encryption_mode)),
                 antialias_level: U32LE::new(self.aa_levels),
 
                 // Copy over fields from ExtConfig.
@@ -602,7 +708,7 @@ impl Builder {
     }
 
     fn write_record(
-        record: &impl AsBytes,
+        record: &(impl IntoBytes + Immutable),
         mut out: impl io::Write + io::Seek,
     ) -> io::Result<u64> {
         let offset = out.seek(io::SeekFrom::Current(0))?;

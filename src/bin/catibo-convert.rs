@@ -2,40 +2,42 @@ use std::error::Error;
 
 use num_traits::FromPrimitive;
 use rayon::prelude::*;
-use structopt::StructOpt;
+use clap::Parser;
 
 use catibo::Magic;
 
 /// Performs format conversions for supported 3D volumetric file types.
-#[derive(StructOpt, Debug)]
-#[structopt(name = "catibo-convert", max_term_width = 80)]
+#[derive(Parser, Debug)]
+#[command(name = "catibo-convert", max_term_width = 80)]
 struct Args {
     /// Output encryption key override, or 0 to disable output encryption.
     ///
     /// Must be a 32-bit integer. If this option isn't present, the encryption
     /// key from the input (if any) will be reused. Ignored if the output format
     /// does not support encryption.
-    #[structopt(long)]
+    #[arg(long)]
     key: Option<u32>,
     /// Output file format.
     ///
     /// If omitted, the format is guessed from the file extension. The format
     /// must be provided explicitly if the output file does not have an
     /// extension, or if the extension is non-standard.
-    #[structopt(short = "O", long,
-        possible_values = Magic::variants(),
-        case_insensitive = true)]
+    #[arg(short = 'O', long, value_parser = parse_magic)]
     output_format: Option<Magic>,
     /// File to read.
-    #[structopt(parse(from_os_str))]
     input: std::path::PathBuf,
     /// File to write.
-    #[structopt(parse(from_os_str))]
     output: std::path::PathBuf,
 }
 
+fn parse_magic(s: &str) -> Result<Magic, String> {
+    s.parse().map_err(|_| {
+        format!("expected one of: {}", Magic::variants().join(", "))
+    })
+}
+
 fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
-    let args = Args::from_args();
+    let args = Args::parse();
 
     let output_format = args
         .output_format
