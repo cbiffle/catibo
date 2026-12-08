@@ -3,13 +3,13 @@
 use std::mem::size_of;
 
 use num_traits::FromPrimitive;
-use zerocopy::{FromBytes, LayoutVerified, Unaligned};
+use zerocopy::{FromBytes, Immutable, KnownLayout, Unaligned};
 
 use crate::crypto;
 use crate::rle;
 use crate::{
-    ExtConfig, ExtConfig2, HeaderStyle, ImageHeader, LayerHeader, Magic,
-    MagicHeader, OmniHeader, SplitHeader,
+    ExtConfig, ExtConfig2, HeaderStyle, ImageHeader, LayerHeader,
+    LayerHeaderEx, Magic, MagicHeader, OmniHeader, SplitHeader,
 };
 
 /// Borrows from an in-memory file image to indicate all known records in the
@@ -37,6 +37,9 @@ pub struct Layout<'a> {
     pub layer_table: &'a [LayerHeader],
     /// Encoded data corresponding to records in `layer_table`.
     pub layer_data: Vec<&'a [u8]>,
+    /// Extended per-layer records (version 3 CTB files), corresponding to
+    /// records in `layer_table`. Empty for files that don't have them.
+    pub layer_ex: Vec<&'a LayerHeaderEx>,
 }
 
 /// Reference to file headers from `Layout`, which changes shape depending on
@@ -256,6 +259,25 @@ pub fn parse_file(buf: &[u8]) -> Result<Layout<'_>, ParseError> {
         .collect();
     let layer_data = layer_data?;
 
+    // Version 3 CTB files store a `LayerHeaderEx` right before each layer's
+    // data.
+    let layer_ex = if magic == Magic::CTB && magic_header.version.get() >= 3 {
+        let ex_size = size_of::<LayerHeaderEx>() as u32;
+        layer_table
+            .iter()
+            .map(|hdr| {
+                let offset = hdr
+                    .data_offset
+                    .get()
+                    .checked_sub(ex_size)
+                    .ok_or(ParseError::Truncated)?;
+                parse_type::<LayerHeaderEx>(buf, offset)
+            })
+            .collect::<Result<Vec<_>, _>>()?
+    } else {
+        vec![]
+    };
+
     Ok(Layout {
         magic: magic_header,
         header: headers,
@@ -266,49 +288,36 @@ pub fn parse_file(buf: &[u8]) -> Result<Layout<'_>, ParseError> {
         small_preview_data,
         layer_table,
         layer_data,
+        layer_ex,
     })
 }
 
-fn parse_type<T: FromBytes + Unaligned>(
+fn parse_type<T: FromBytes + KnownLayout + Immutable + Unaligned>(
     buf: &[u8],
     offset: u32,
 ) -> Result<&T, ParseError> {
-    Ok(LayoutVerified::<_, T>::new_unaligned(parse_bytes(
-        buf,
-        offset,
-        size_of::<T>() as u32,
-    )?)
-    .ok_or(ParseError::Truncated)?
-    .into_ref())
+    let bytes = parse_bytes(buf, offset, size_of::<T>() as u32)?;
+    T::ref_from_bytes(bytes).map_err(|_| ParseError::Truncated)
 }
 
-fn parse_slice<T: FromBytes + Unaligned>(
+fn parse_slice<T: FromBytes + Immutable + Unaligned>(
     buf: &[u8],
     offset: u32,
     len: u32,
 ) -> Result<&[T], ParseError> {
-    Ok(LayoutVerified::<_, [T]>::new_slice_unaligned(parse_bytes(
-        buf,
-        offset,
-        size_of::<T>() as u32 * len,
-    )?)
-    .ok_or(ParseError::Truncated)?
-    .into_slice())
+    let bytes = parse_bytes(buf, offset, size_of::<T>() as u32 * len)?;
+    <[T]>::ref_from_bytes(bytes).map_err(|_| ParseError::Truncated)
 }
 
-fn parse_type_prefix<T: FromBytes + Unaligned>(
+fn parse_type_prefix<T: FromBytes + KnownLayout + Immutable + Unaligned>(
     buf: &[u8],
     offset: u32,
     len: u32,
 ) -> Result<&T, ParseError> {
-    Ok(
-        LayoutVerified::<_, T>::new_unaligned_from_prefix(parse_bytes(
-            buf, offset, len,
-        )?)
-        .ok_or(ParseError::Truncated)?
-        .0
-        .into_ref(),
-    )
+    let bytes = parse_bytes(buf, offset, len)?;
+    T::ref_from_prefix(bytes)
+        .map(|(t, _rest)| t)
+        .map_err(|_| ParseError::Truncated)
 }
 
 fn parse_bytes(buf: &[u8], offset: u32, len: u32) -> Result<&[u8], ParseError> {

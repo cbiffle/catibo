@@ -1,18 +1,17 @@
 use std::error::Error;
 
-use structopt::StructOpt;
+use clap::Parser;
 
 /// Extracts and prints header information from supported volumetric file types.
-#[derive(StructOpt, Debug)]
-#[structopt(name = "catibo-inspect", max_term_width = 80)]
+#[derive(Parser, Debug)]
+#[command(name = "catibo-inspect", max_term_width = 80)]
 struct Args {
     /// File to read.
-    #[structopt(parse(from_os_str))]
     input: std::path::PathBuf,
 }
 
 fn main() -> Result<(), Box<dyn Error>> {
-    let args = Args::from_args();
+    let args = Args::parse();
 
     let input_image = std::fs::read(args.input)?;
     let parsed = catibo::input::parse_file(&input_image)?;
@@ -49,6 +48,12 @@ fn main() -> Result<(), Box<dyn Error>> {
     println!("--- layer table ---");
     for (i, layer) in parsed.layer_table.iter().enumerate() {
         println!("{}: {:#x?}", i, layer);
+    }
+    if !parsed.layer_ex.is_empty() {
+        println!("--- extended layer records (v3) ---");
+        for (i, ex) in parsed.layer_ex.iter().enumerate() {
+            println!("{}: {:#x?}", i, ex);
+        }
     }
 
     Ok(())

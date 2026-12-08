@@ -5,31 +5,29 @@ use std::error::Error;
 use std::mem::size_of;
 
 use catibo::*;
-use structopt::StructOpt;
-use zerocopy::{FromBytes, LayoutVerified, Unaligned};
+use clap::Parser;
+use zerocopy::{FromBytes, Immutable, KnownLayout, Unaligned};
 
 /// Provides simple dumps of the PHZ file format, which is still being reverse
 /// engineered and is probably wrong.
-#[derive(StructOpt, Debug)]
-#[structopt(name = "phz", max_term_width = 80)]
+#[derive(Parser, Debug)]
+#[command(name = "phz", max_term_width = 80)]
 struct Args {
     /// File to read.
-    #[structopt(parse(from_os_str))]
     input: std::path::PathBuf,
 }
 
 fn main() -> Result<(), Box<dyn Error>> {
-    let args = Args::from_args();
+    let args = Args::parse();
 
     let input_image = std::fs::read(args.input)?;
     let header_slice = &input_image[..size_of::<PhzHeader>()];
-    let lvr = LayoutVerified::<_, PhzHeader>::new_unaligned(header_slice);
-    let header = match lvr {
-        None => {
+    let header = match PhzHeader::ref_from_bytes(header_slice) {
+        Err(_) => {
             eprintln!("hmmm... file not long enough for header...");
             std::process::exit(1);
         }
-        Some(hdr) => hdr.into_ref(),
+        Ok(hdr) => hdr,
     };
     println!("{:#?}", header);
 
@@ -37,17 +35,14 @@ fn main() -> Result<(), Box<dyn Error>> {
         as usize
         ..header.layer_table_offset.get() as usize
             + header.layer_table_count.get() as usize * 36];
-    let lvr = LayoutVerified::<_, [catibo::LayerHeader]>::new_slice_unaligned(
-        layer_table_slice,
-    );
-
-    let layer_table = match lvr {
-        None => {
-            eprintln!("hmmm... what went wrong with the layer table");
-            std::process::exit(2);
-        }
-        Some(t) => t.into_slice(),
-    };
+    let layer_table =
+        match <[catibo::LayerHeader]>::ref_from_bytes(layer_table_slice) {
+            Err(_) => {
+                eprintln!("hmmm... what went wrong with the layer table");
+                std::process::exit(2);
+            }
+            Ok(t) => t,
+        };
 
     for (i, lhd) in layer_table.iter().enumerate() {
         //println!("# layer {}", i);
@@ -111,7 +106,7 @@ fn hexdump(data: &[u8]) {
 }
 
 /// Inferred PHZ header, which appears to be a remix of the original headers.
-#[derive(Clone, Debug, FromBytes, Unaligned)]
+#[derive(Clone, Debug, FromBytes, Immutable, KnownLayout, Unaligned)]
 #[repr(C)]
 struct PhzHeader {
     magic: U32LE,

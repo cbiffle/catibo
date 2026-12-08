@@ -65,9 +65,9 @@ pub mod input;
 pub mod output;
 pub mod rle;
 
-use byteorder::LittleEndian;
 use num_derive::{FromPrimitive, ToPrimitive};
-use zerocopy::{AsBytes, FromBytes, Unaligned};
+use zerocopy::byteorder::LittleEndian;
+use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned};
 
 /// Enumeration of known magic number values. Also punned as a way of indicating
 /// file formats, since that's what magic numbers are for.
@@ -85,9 +85,16 @@ pub enum Magic {
 impl Magic {
     /// Checks whether a given version number is recognized for files with this
     /// magic number.
+    ///
+    /// CTB files with this magic exist as version 2 and version 3. Version 3
+    /// adds a `LayerHeaderEx` record in front of each layer's data, carrying
+    /// per-layer lift/retract/PWM settings. (Versions 4 and 5 use different
+    /// magic numbers and are not supported here.)
     pub fn is_version_ok(self, version: u32) -> bool {
-        // Currently, every file observed in the wild uses version 2.
-        version == 2
+        match self {
+            Self::CTB => version == 2 || version == 3,
+            _ => version == 2,
+        }
     }
 
     /// Checks whether files with this magic number are expected to use
@@ -174,7 +181,7 @@ pub type U32LE = zerocopy::byteorder::U32<LittleEndian>;
 pub type U16LE = zerocopy::byteorder::U16<LittleEndian>;
 
 /// A little-endian `f32`, not necessarily aligned.
-#[derive(Copy, Clone, Default, AsBytes, FromBytes, Unaligned)]
+#[derive(Copy, Clone, Default, IntoBytes, FromBytes, Immutable, KnownLayout, Unaligned)]
 #[repr(transparent)]
 pub struct F32LE(U32LE);
 
@@ -201,7 +208,7 @@ impl core::fmt::Debug for F32LE {
 
 /// Common file header layout. This comes at the start of the file and tells us
 /// what to look for next.
-#[derive(Clone, Debug, Default, AsBytes, FromBytes, Unaligned)]
+#[derive(Clone, Debug, Default, IntoBytes, FromBytes, Immutable, KnownLayout, Unaligned)]
 #[repr(C)]
 pub struct MagicHeader {
     /// Magic number that determines the file encoding, etc. Values we currently
@@ -216,7 +223,7 @@ pub struct MagicHeader {
 /// This header record is split over three physical records: this one,
 /// `ExtConfig`, and `ExtConfig2`. It preferences the other two by offset and
 /// size. (This appears to be for historical reasons.)
-#[derive(Clone, Debug, Default, AsBytes, FromBytes, Unaligned)]
+#[derive(Clone, Debug, Default, IntoBytes, FromBytes, Immutable, KnownLayout, Unaligned)]
 #[repr(C)]
 pub struct SplitHeader {
     /// Printer output volume in millimeters along X, Y, Z.
@@ -306,7 +313,7 @@ pub struct SplitHeader {
 
 /// Configuration extension record. This includes some print settings that are
 /// not part of the file header.
-#[derive(Clone, Debug, Default, AsBytes, FromBytes, Unaligned)]
+#[derive(Clone, Debug, Default, IntoBytes, FromBytes, Immutable, KnownLayout, Unaligned)]
 #[repr(C)]
 pub struct ExtConfig {
     /// Bed lift distance during bottom layers, in millimeters.
@@ -340,13 +347,14 @@ pub struct ExtConfig {
     /// `SplitHeader::bot_layer_count`, always matches in the wild.
     pub bot_layer_count: U32LE,
 
-    /// 16 bytes apparently reserved for expansion
+    /// 16 bytes apparently reserved for expansion. (UVtools writes `0x1234`
+    /// into the final word for version 2 CTB files.)
     pub _unknown_2c: [u8; 16],
 }
 
 /// Configuration extension record, volume two. This includes more print
 /// settings that are not part of the file header.
-#[derive(Clone, Debug, Default, AsBytes, FromBytes, Unaligned)]
+#[derive(Clone, Debug, Default, IntoBytes, FromBytes, Immutable, KnownLayout, Unaligned)]
 #[repr(C)]
 pub struct ExtConfig2 {
     /// Unknown run of 28 bytes, always zero in practice.
@@ -359,16 +367,20 @@ pub struct ExtConfig2 {
     pub machine_type_offset: U32LE,
     /// Number of bytes in printer type name.
     pub machine_type_len: U32LE,
-    /// Controls the encryption parameters. This field is not completely
-    /// understood. Zero for unencrypted files.
-    ///
-    /// Observed values:
-    /// - `ctb`: `0xF`
-    /// - `phz`: `0x1c` (though not using this header format)
-    pub encryption_mode: U32LE,
+    /// Formerly read as a 32-bit "encryption mode"; UVtools decodes it as an
+    /// antialiasing flag byte. Observed values: `0xF` in `ctb`, `0` in
+    /// `cbddlp`.
+    pub encryption_mode: u8,
+    /// Unused padding.
+    pub _padding_29: [u8; 2],
+    /// Per-layer-settings flag. When zero, printers use the file-wide settings
+    /// from the header. Version 3 CTB files set `0x30` (`version * 0x10`) to
+    /// make the printer honor the per-layer `LayerHeaderEx` values.
+    pub per_layer_settings: u8,
 
     /// This mysterious number increments with some combination of time and
-    /// slicing.
+    /// slicing. (UVtools treats it as a "modified" timestamp, in minutes since
+    /// the Unix epoch.)
     pub mysterious_id: U32LE,
 
     /// User antialiasing setting.
@@ -389,7 +401,7 @@ pub struct ExtConfig2 {
 }
 
 /// Record used to describe the preview images.
-#[derive(Clone, Debug, Default, AsBytes, FromBytes, Unaligned)]
+#[derive(Clone, Debug, Default, IntoBytes, FromBytes, Immutable, KnownLayout, Unaligned)]
 #[repr(C)]
 pub struct ImageHeader {
     /// Size along X, Y, in pixels.
@@ -408,7 +420,7 @@ pub struct ImageHeader {
 ///
 /// Files contain a contiguous table of these, referenced from the file header.
 /// These in turn reference each layer's data.
-#[derive(Clone, Debug, Default, AsBytes, FromBytes, Unaligned)]
+#[derive(Clone, Debug, Default, IntoBytes, FromBytes, Immutable, KnownLayout, Unaligned)]
 #[repr(C)]
 pub struct LayerHeader {
     /// Position of the build platform for this layer, in millimeters.
@@ -422,8 +434,53 @@ pub struct LayerHeader {
     /// Length of this layer's encoded data, in bytes.
     pub data_len: U32LE,
 
-    /// Unknown run of 16 bytes, always zeroed in practice.
-    pub _unknown_14: [u8; 16],
+    /// "Page" of the data offset: the real file offset is
+    /// `page_number * 4GiB + data_offset`. Always zero for files under 4GiB.
+    pub page_number: U32LE,
+    /// Size of the per-layer record set: 36 (`LayerHeader` alone) in version 2
+    /// files, 84 (`LayerHeader` + `LayerHeaderEx`) in version 3 files. Some
+    /// writers leave this zero in version 2 files.
+    pub table_size: U32LE,
+
+    /// Unknown run of 8 bytes, always zeroed in practice.
+    pub _unknown_1c: [u8; 8],
+}
+
+/// Extended per-layer record used by version 3 CTB files.
+///
+/// It is stored immediately *before* each layer's encoded data (so at
+/// `LayerHeader::data_offset - 84`), and begins with a copy of the layer's
+/// `LayerHeader`. Its settings are only honored by the printer when
+/// `ExtConfig2::per_layer_settings` is set.
+#[derive(Clone, Debug, Default, IntoBytes, FromBytes, Immutable, KnownLayout, Unaligned)]
+#[repr(C)]
+pub struct LayerHeaderEx {
+    /// Copy of the layer's entry in the layer table.
+    pub header: LayerHeader,
+    /// Size of this record plus the layer's encoded data, in bytes.
+    pub total_size: U32LE,
+    /// Platform lift distance after this layer, in millimeters.
+    pub lift_dist_mm: F32LE,
+    /// Platform lift speed after this layer, in millimeters per minute.
+    pub lift_speed_mmpm: F32LE,
+    /// Second-stage lift distance (CTB v4+ only; zero in v3).
+    pub lift_dist2_mm: F32LE,
+    /// Second-stage lift speed (CTB v4+ only; zero in v3).
+    pub lift_speed2_mmpm: F32LE,
+    /// Platform retract speed after lifting, in millimeters per minute.
+    pub retract_speed_mmpm: F32LE,
+    /// Second-stage retract distance (CTB v4+ only; zero in v3).
+    pub retract_dist2_mm: F32LE,
+    /// Second-stage retract speed (CTB v4+ only; zero in v3).
+    pub retract_speed2_mmpm: F32LE,
+    /// Wait time before lift (CTB v4+ only; zero in v3).
+    pub rest_before_lift_s: F32LE,
+    /// Wait time after lift (CTB v4+ only; zero in v3).
+    pub rest_after_lift_s: F32LE,
+    /// Wait time after retract (CTB v4+ only; zero in v3).
+    pub rest_after_retract_s: F32LE,
+    /// UV LED PWM level for this layer, 0-255, stored as a float.
+    pub pwm_level: F32LE,
 }
 
 /// A unified file header that combines the role of `SplitHeader`, `ExtConfig`,
@@ -436,7 +493,7 @@ pub struct LayerHeader {
 ///
 /// The format of all referenced records (`ImageHeader`, `LayerHeader`) does not
 /// appear to have changed.
-#[derive(Clone, Debug, Default, AsBytes, FromBytes, Unaligned)]
+#[derive(Clone, Debug, Default, IntoBytes, FromBytes, Immutable, KnownLayout, Unaligned)]
 #[repr(C)]
 pub struct OmniHeader {
     /// File-wide layer height setting. This reflects the setting used in the
@@ -559,3 +616,15 @@ pub struct OmniHeader {
     /// Consistently zeroed.
     pub _zero_c0: [u8; 4 * 6],
 }
+
+// Record sizes are fixed by the file format; catch accidental layout changes.
+const _: () = {
+    use core::mem::size_of;
+    assert!(size_of::<MagicHeader>() == 8);
+    assert!(size_of::<SplitHeader>() == 104);
+    assert!(size_of::<ExtConfig>() == 0x3C);
+    assert!(size_of::<ExtConfig2>() == 0x4C);
+    assert!(size_of::<ImageHeader>() == 32);
+    assert!(size_of::<LayerHeader>() == 36);
+    assert!(size_of::<LayerHeaderEx>() == 84);
+};
